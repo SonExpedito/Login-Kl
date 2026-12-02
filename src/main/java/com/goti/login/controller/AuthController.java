@@ -84,6 +84,17 @@ public class AuthController {
         }
     }
 
+    @PostMapping("/logout")
+    public ResponseEntity<?> logout(HttpServletResponse response) {
+        Cookie cookie = new Cookie("jwt_token", "");
+        cookie.setHttpOnly(true);
+        cookie.setSecure(false);
+        cookie.setPath("/");
+        cookie.setMaxAge(0);
+        response.addCookie(cookie);
+        return ResponseEntity.ok(Map.of("mensagem", "Logout realizado com sucesso"));
+    }
+
     private void adicionarCookieJwt(HttpServletResponse response, String token) {
         Cookie cookie = new Cookie("jwt_token", token);
         cookie.setHttpOnly(true);       // Protege contra ataques XSS
