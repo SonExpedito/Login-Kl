@@ -1,6 +1,5 @@
 package com.goti.login.controller;
 
-import org.springframework.aot.hint.annotation.RegisterReflectionForBinding;
 import com.goti.login.dto.AuthDTOs.*;
 import com.goti.login.model.Usuario;
 import com.goti.login.repository.UsuarioRepository;
@@ -16,11 +15,6 @@ import java.util.Map;
 
 @RestController
 @RequestMapping("/auth")
-@RegisterReflectionForBinding({
-    RegistroDTO.class,
-    LoginDTO.class,
-    RespostaAuthDTO.class
-})
 public class AuthController {
 
     private final UsuarioRepository usuarioRepository;
