@@ -1,44 +1,42 @@
 package com.goti.login.security;
 
-import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.SignatureAlgorithm;
-import io.jsonwebtoken.security.Keys;
+import com.nimbusds.jose.*;
+import com.nimbusds.jose.crypto.*;
+import com.nimbusds.jwt.*;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
-
-import java.security.Key;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.http.HttpStatus;
+import java.nio.charset.StandardCharsets;
 import java.util.Date;
 
 @Component
 public class JwtUtil {
-
-    @Value("${jwt.secret}")
-    private String secret;
-
-    @Value("${jwt.expiration}")
-    private Long expiration;
-
-    private Key getSignKey() {
-        return Keys.hmacShaKeyFor(secret.getBytes());
+    private final byte[] chave;
+    public JwtUtil(@Value("${jwt.secret}") String secret) {
+        if ("true".equalsIgnoreCase(System.getenv("RENDER")) && secret.equals("local-development-only-change-this-32bytes"))
+            throw new IllegalStateException("Configure JWT_SECRET no Render antes de iniciar.");
+        this.chave = secret.getBytes(StandardCharsets.UTF_8);
+        if (chave.length < 32) throw new IllegalArgumentException("JWT_SECRET deve ter no mínimo 32 bytes");
     }
-
-    public String gerarToken(String usuarioId, String email, String nome) {
-        return Jwts.builder()
-                .setSubject(usuarioId)
-                .claim("email", email)
-                .claim("nome", nome)
-                .setIssuedAt(new Date())
-                .setExpiration(new Date(System.currentTimeMillis() + expiration))
-                .signWith(getSignKey(), SignatureAlgorithm.HS256)
-                .compact();
+    public String gerarToken(String id, String email, String nome) {
+        try {
+            var claims = new JWTClaimsSet.Builder().subject(id).issuer("gotreams")
+                .claim("email", email).claim("nome", nome).issueTime(new Date())
+                .expirationTime(new Date(System.currentTimeMillis() + 86400000L)).build();
+            var jwt = new SignedJWT(new JWSHeader(JWSAlgorithm.HS256), claims);
+            jwt.sign(new MACSigner(chave));
+            return jwt.serialize();
+        } catch (JOSEException e) { throw new IllegalStateException("Não foi possível emitir a sessão", e); }
     }
-
-    public Claims extrairClaims(String token) {
-        return Jwts.parserBuilder()
-                .setSigningKey(getSignKey())
-                .build()
-                .parseClaimsJws(token)
-                .getBody();
+    public JWTClaimsSet validar(String token) {
+        try {
+            if (token == null || token.isBlank()) throw new IllegalArgumentException();
+            var jwt = SignedJWT.parse(token);
+            if (!JWSAlgorithm.HS256.equals(jwt.getHeader().getAlgorithm()) || !jwt.verify(new MACVerifier(chave))) throw new IllegalArgumentException();
+            var claims = jwt.getJWTClaimsSet();
+            if (!"gotreams".equals(claims.getIssuer()) || claims.getExpirationTime() == null || !claims.getExpirationTime().after(new Date()) || claims.getSubject() == null || claims.getSubject().isBlank()) throw new IllegalArgumentException();
+            return claims;
+        } catch (Exception e) { throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Sessão inválida ou expirada"); }
     }
 }

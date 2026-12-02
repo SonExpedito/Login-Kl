@@ -4,103 +4,63 @@ import com.goti.login.dto.AuthDTOs.*;
 import com.goti.login.model.Usuario;
 import com.goti.login.repository.UsuarioRepository;
 import com.goti.login.security.JwtUtil;
-import io.jsonwebtoken.Claims;
-import jakarta.servlet.http.Cookie;
-import jakarta.servlet.http.HttpServletResponse;
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.*;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.web.bind.annotation.*;
-
+import java.util.Locale;
 import java.util.Map;
+import java.nio.charset.StandardCharsets;
 
 @RestController
 @RequestMapping("/auth")
 public class AuthController {
-
-    private final UsuarioRepository usuarioRepository;
-    private final JwtUtil jwtUtil;
-
-    public AuthController(UsuarioRepository usuarioRepository, JwtUtil jwtUtil) {
-        this.usuarioRepository = usuarioRepository;
-        this.jwtUtil = jwtUtil;
+    private final UsuarioRepository usuarios;
+    private final JwtUtil jwt;
+    private final boolean secure;
+    private final BCryptPasswordEncoder senhas = new BCryptPasswordEncoder();
+    public AuthController(UsuarioRepository usuarios, JwtUtil jwt, @Value("${app.cookie.secure:false}") boolean secure) {
+        this.usuarios = usuarios; this.jwt = jwt; this.secure = secure;
     }
-
+    private boolean senhaValida(String senha) { return senha != null && senha.length() >= 6 && senha.getBytes(StandardCharsets.UTF_8).length <= 72; }
+    private String email(String email) { return email == null ? "" : email.trim().toLowerCase(Locale.ROOT); }
+    private Map<String,String> dados(Usuario u) { return Map.of("usuarioId", u.getId(), "nome", u.getNome(), "email", u.getEmail()); }
+    private ResponseCookie cookie(String token, long segundos) {
+        return ResponseCookie.from("jwt_token", token).httpOnly(true).secure(secure).sameSite("Lax").path("/").maxAge(segundos).build();
+    }
+    private ResponseEntity<?> sessao(Usuario u, HttpStatus status) {
+        String token = jwt.gerarToken(u.getId(), u.getEmail(), u.getNome());
+        return ResponseEntity.status(status).header(HttpHeaders.SET_COOKIE, cookie(token, 86400).toString())
+            .cacheControl(CacheControl.noStore()).body(dados(u));
+    }
     @PostMapping("/registro")
-    public ResponseEntity<?> registrar(@RequestBody RegistroDTO dto, HttpServletResponse response) {
-        if (usuarioRepository.existsByEmail(dto.email())) {
-            return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                    .body(Map.of("erro", "Email já cadastrado!"));
-        }
-
-        Usuario usuario = new Usuario(dto.email(), dto.senha(), dto.nome());
-        Usuario salvo = usuarioRepository.save(usuario);
-
-        String token = jwtUtil.gerarToken(salvo.getId(), salvo.getEmail(), salvo.getNome());
-        adicionarCookieJwt(response, token);
-
-        return ResponseEntity.status(HttpStatus.CREATED)
-                .body(new RespostaAuthDTO(token, salvo.getId(), salvo.getNome(), salvo.getEmail()));
-    }
-
-    @PostMapping("/login")
-    public ResponseEntity<?> login(@RequestBody LoginDTO dto, HttpServletResponse response) {
-        return usuarioRepository.findByEmail(dto.email())
-                .filter(u -> u.getSenha().equals(dto.senha()))
-                .map(u -> {
-                    String token = jwtUtil.gerarToken(u.getId(), u.getEmail(), u.getNome());
-                    adicionarCookieJwt(response, token);
-                    return ResponseEntity.ok(new RespostaAuthDTO(token, u.getId(), u.getNome(), u.getEmail()));
-                })
-                .orElse(ResponseEntity.status(HttpStatus.UNAUTHORIZED)
-                        .body(new RespostaAuthDTO(null, null, null, "Credenciais inválidas")));
-    }
-
-    // Endpoint para ler os dados do usuário atual a partir do cookie ou header
-    @GetMapping("/me")
-    public ResponseEntity<?> obterUsuarioAutenticado(
-            @CookieValue(name = "jwt_token", required = false) String cookieToken,
-            @RequestHeader(name = "Authorization", required = false) String authHeader) {
-
-        String token = null;
-        if (cookieToken != null && !cookieToken.isBlank()) {
-            token = cookieToken;
-        } else if (authHeader != null && authHeader.startsWith("Bearer ")) {
-            token = authHeader.substring(7);
-        }
-
-        if (token == null) {
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("erro", "Não autenticado"));
-        }
-
+    public ResponseEntity<?> registrar(@RequestBody RegistroDTO dto) {
+        String email = email(dto.email());
+        if (dto.nome() == null || dto.nome().isBlank() || dto.nome().length() > 120 || email.length() > 254 || !email.matches("[^\\s@]+@[^\\s@]+\\.[^\\s@]+") || !senhaValida(dto.senha()))
+            return ResponseEntity.badRequest().body(Map.of("erro", "Informe nome, e-mail válido e senha de 6 a 72 bytes."));
+        if (usuarios.existsByEmail(email)) return ResponseEntity.status(409).body(Map.of("erro", "E-mail já cadastrado."));
         try {
-            Claims claims = jwtUtil.extrairClaims(token);
-            return ResponseEntity.ok(Map.of(
-                    "usuarioId", claims.getSubject(),
-                    "email", claims.get("email"),
-                    "nome", claims.get("nome")
-            ));
-        } catch (Exception e) {
-            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("erro", "Token inválido ou expirado"));
+            Usuario salvo = usuarios.saveAndFlush(new Usuario(email, senhas.encode(dto.senha()), dto.nome().trim()));
+            return sessao(salvo, HttpStatus.CREATED);
+        } catch (DataIntegrityViolationException e) { return ResponseEntity.status(409).body(Map.of("erro", "E-mail já cadastrado.")); }
+    }
+    @PostMapping("/login")
+    public ResponseEntity<?> login(@RequestBody LoginDTO dto) {
+        if (senhaValida(dto.senha())) {
+            var usuario = usuarios.findByEmail(email(dto.email()));
+            if (usuario.isPresent() && senhas.matches(dto.senha(), usuario.get().getSenha())) return sessao(usuario.get(), HttpStatus.OK);
         }
+        return ResponseEntity.status(401).body(Map.of("erro", "E-mail ou senha inválidos."));
     }
-
+    @GetMapping("/me")
+    public ResponseEntity<?> me(@CookieValue(name="jwt_token",required=false) String token,
+                                @RequestHeader(name="Authorization",required=false) String header) {
+        if (token == null && header != null && header.startsWith("Bearer ")) token = header.substring(7);
+        var claims = jwt.validar(token);
+        return usuarios.findById(claims.getSubject()).<ResponseEntity<?>>map(u -> ResponseEntity.ok().cacheControl(CacheControl.noStore()).body(dados(u)))
+            .orElseGet(() -> ResponseEntity.status(401).body(Map.of("erro", "Usuário não encontrado.")));
+    }
     @PostMapping("/logout")
-    public ResponseEntity<?> logout(HttpServletResponse response) {
-        Cookie cookie = new Cookie("jwt_token", "");
-        cookie.setHttpOnly(true);
-        cookie.setSecure(false);
-        cookie.setPath("/");
-        cookie.setMaxAge(0);
-        response.addCookie(cookie);
-        return ResponseEntity.ok(Map.of("mensagem", "Logout realizado com sucesso"));
-    }
-
-    private void adicionarCookieJwt(HttpServletResponse response, String token) {
-        Cookie cookie = new Cookie("jwt_token", token);
-        cookie.setHttpOnly(true);       // Protege contra ataques XSS
-        cookie.setSecure(false);         // Deixe true em produção HTTPS, false para testes locais HTTP
-        cookie.setPath("/");
-        cookie.setMaxAge(24 * 60 * 60);  // 1 dia de duração
-        response.addCookie(cookie);
-    }
+    public ResponseEntity<Void> logout() { return ResponseEntity.noContent().header(HttpHeaders.SET_COOKIE, cookie("",0).toString()).build(); }
 }
